@@ -37,7 +37,7 @@ new_systems() {
   for member in $(seq --format c%g "${1}"); do
     state_dir="${test_dir}/${member}"
     mkdir -p "${state_dir}"
-    microd --state-dir "${state_dir}" "${cluster_flags[@]}" "${microd_args[@]:2}" &
+    microd --state-dir "${state_dir}" "${cluster_flags[@]}" "${microd_args[@]:1}" &
     microctl --state-dir "${state_dir}" waitready
   done
 }
@@ -455,9 +455,6 @@ test_membership_consistency() {
   token_c3=$(microctl --state-dir "${test_dir}/c1" tokens add "c3")
   microctl --state-dir "${test_dir}/c3" init "c3" 127.0.0.1:9003 --token "${token_c3}"
 
-  # Fetch join token for c4
-  token_c4=$(microctl --state-dir "${test_dir}/c1" tokens add "c4")
-
   # Wait for cluster to stabilize
   echo "  -> Waiting for cluster members to exit PENDING state"
 
@@ -486,7 +483,7 @@ test_membership_consistency() {
   # Remove c2's membership from core_cluster_members (simulating partial remove failure)
   microctl --state-dir "${test_dir}/c1" sql "DELETE FROM core_cluster_members WHERE name = 'c2'"
 
-  echo "  -> Created inconsistent state (c2 removed from database but still in truststore until heartbeat timeout)"
+  echo "  -> Created orphaned member (c2 removed from database, still in dqlite and truststore)"
 
   # Test member removal with inconsistent state
   echo "  -> Testing member removal with inconsistent state"
@@ -495,39 +492,44 @@ test_membership_consistency() {
     cat /tmp/remove_error
     exit 1
   else
-    echo "  -> Member removal correctly blocked due to membership inconsistency"
+    echo "  -> Member removal failed as expected"
     cat /tmp/remove_error
   fi
 
-  # Try to join a new member - this should fail due to inconsistency
-  echo "  -> Testing join of new member c4 with inconsistent state"
+  # The consistency check evicts the orphaned dqlite member and the heartbeat clears the
+  # stale truststore entry; wait for that before joining, so the fresh token lists only
+  # healthy members
+  echo "  -> Waiting for the cluster to self-heal"
+  retry_count=0
+  max_retries=10
+  until token_c4=$(microctl --state-dir "${test_dir}/c1" tokens add "c4" 2>/dev/null); do
+    retry_count=$((retry_count + 1))
+    if [ ${retry_count} -ge ${max_retries} ]; then
+      echo "ERROR: Cluster did not self-heal, token generation keeps failing"
+      exit 1
+    fi
+    sleep 1
+  done
+  echo "  -> Token generation succeeded, cluster self-healed"
+
+  echo "  -> Testing join of new member c4 after self-healing"
   if microctl --state-dir "${test_dir}/c4" init "c4" 127.0.0.1:9004 --token "${token_c4}" 2>/tmp/join_error; then
-    echo "ERROR: Member c4 should not have been able to join due to inconsistent state"
+    echo "  -> Cluster self-healed, c4 joined successfully"
+  else
+    echo "ERROR: Member c4 should have been able to join after the cluster self-healed"
     cat /tmp/join_error
     exit 1
-  else
-    echo "  -> Membership inconsistency correctly detected, c4 join blocked"
-    cat /tmp/join_error
   fi
 
-  # Attempt to generate token should fail
-  echo "  -> Testing token generation with inconsistent state"
-  if microctl --state-dir "${test_dir}/c1" tokens add c5 2>/tmp/token_error; then
-    echo "ERROR: Token generation should have failed due to inconsistent state"
-    cat /tmp/token_error
+  # The heal already removed c2 everywhere, so even a forced removal only reports it missing
+  echo "  -> Testing forced removal of the healed member"
+  if microctl --state-dir "${test_dir}/c1" cluster remove c2 --force --address 127.0.0.1:9002 2>/tmp/force_error; then
+    echo "ERROR: Forced removal should have reported c2 as gone after the cluster self-healed"
+    cat /tmp/force_error
     exit 1
   else
-    echo "  -> Token generation correctly blocked due to membership inconsistency"
-    cat /tmp/token_error
-  fi
-
-  # Test member force flag overrides during removal with inconsistent state works
-  echo "  -> Testing member force removal with inconsistent state"
-  if microctl --state-dir "${test_dir}/c1" cluster remove c2 --force --address 127.0.0.1:9002; then
-    echo "  -> Member c2 force removal succeeded as expected"
-  else
-    echo "ERROR: Member force removal should have succeeded despite inconsistent state"
-    exit 1
+    echo "  -> Forced removal correctly reported c2 as gone"
+    cat /tmp/force_error
   fi
 
   # Generating a new token should now succeed
@@ -548,7 +550,9 @@ test_membership_consistency() {
 test_truststore_force_removal() {
   echo "Testing force removal"
 
-  new_systems 3 --heartbeat 2s
+  # Slow heartbeats: the deleted truststore entry must outlive the consistency check
+  # window, or the heartbeat repopulates it before the removal attempt notices
+  new_systems 3 --heartbeat 10s
 
   # Bootstrap first member
   microctl --state-dir "${test_dir}/c1" init "c1" 127.0.0.1:9001 --bootstrap

@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"net/url"
 	"slices"
@@ -19,6 +20,7 @@ import (
 	internalConfig "github.com/canonical/microcluster/v4/internal/config"
 	"github.com/canonical/microcluster/v4/internal/db"
 	"github.com/canonical/microcluster/v4/internal/endpoints"
+	"github.com/canonical/microcluster/v4/internal/log"
 	internalClient "github.com/canonical/microcluster/v4/internal/rest/client"
 	"github.com/canonical/microcluster/v4/internal/trust"
 	"github.com/canonical/microcluster/v4/microcluster/types"
@@ -268,8 +270,23 @@ func (s *InternalState) CheckMembershipConsistency(ctx context.Context) error {
 
 		err = s.checkMembershipConsistency(coreClusterMembers, truststoreRemotes, dqliteNodes)
 		if err != nil {
+			// Repair before failing: a dqlite member with no database row is an orphan
+			// of a failed removal, never a member on its way in, so evict it and re-check.
+			healErr := s.healDqliteMembership(ctx, coreClusterMembers, dqliteNodes)
+			if healErr != nil {
+				logger, loggerErr := log.LoggerFromContext(ctx)
+
+				if loggerErr == nil {
+					logger.Warn("Failed to repair dqlite membership", slog.String("error", healErr.Error()))
+				}
+			}
+
 			select {
 			case <-ctx.Done():
+				if healErr != nil {
+					return fmt.Errorf("Membership consistency check failed (%v) and repair failed: %w", err, healErr)
+				}
+
 				return fmt.Errorf("Membership consistency check failed: %w", err)
 			case <-time.After(200 * time.Millisecond):
 				continue
@@ -278,6 +295,64 @@ func (s *InternalState) CheckMembershipConsistency(ctx context.Context) error {
 
 		return nil
 	}
+}
+
+// healDqliteMembership evicts dqlite members whose address has no core_cluster_members row;
+// joins write that row before entering dqlite, so a missing row is a failed removal's orphan.
+func (s *InternalState) healDqliteMembership(ctx context.Context, coreClusterMembers []cluster.CoreClusterMember, dqliteNodes []dqliteClient.NodeInfo) error {
+	if len(dqliteNodes) == 0 {
+		return nil
+	}
+
+	dbAddresses := make(map[string]struct{}, len(coreClusterMembers))
+	for _, member := range coreClusterMembers {
+		dbAddresses[member.Address] = struct{}{}
+	}
+
+	var orphaned []dqliteClient.NodeInfo
+	for _, node := range dqliteNodes {
+		_, ok := dbAddresses[node.Address]
+
+		if !ok {
+			orphaned = append(orphaned, node)
+		}
+	}
+
+	if len(orphaned) == 0 {
+		return nil
+	}
+
+	leader, err := s.InternalDatabase.Leader(ctx)
+	if err != nil {
+		return fmt.Errorf("Failed to connect to the dqlite leader: %w", err)
+	}
+
+	defer leader.Close()
+
+	leaderInfo, err := leader.Leader(ctx)
+	if err != nil {
+		return fmt.Errorf("Failed to determine the dqlite leader: %w", err)
+	}
+
+	logger, loggerErr := log.LoggerFromContext(ctx)
+
+	for _, node := range orphaned {
+		// Evicting the leader would transfer leadership mid-check; that needs manual recovery.
+		if node.Address == leaderInfo.Address {
+			return fmt.Errorf("Refusing to evict dqlite leader %q (%d), manual recovery is required", node.Address, node.ID)
+		}
+
+		err = db.RemoveDqliteMember(ctx, s.InternalDatabase.Leader, node.ID)
+		if err != nil {
+			return fmt.Errorf("Failed to evict dqlite member %q (%d): %w", node.Address, node.ID, err)
+		}
+
+		if loggerErr == nil {
+			logger.Warn("Evicted orphaned dqlite member", slog.String("address", node.Address), slog.Uint64("id", node.ID))
+		}
+	}
+
+	return nil
 }
 
 // getMembershipData retrieves membership information from all sources.

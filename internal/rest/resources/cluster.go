@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/canonical/microcluster/v4/internal/cluster"
+	"github.com/canonical/microcluster/v4/internal/db"
 	"github.com/canonical/microcluster/v4/internal/log"
 	"github.com/canonical/microcluster/v4/internal/rest/access"
 	internalClient "github.com/canonical/microcluster/v4/internal/rest/client"
@@ -37,6 +38,10 @@ var clusterCmd = types.Endpoint{
 
 	Get: types.EndpointAction{Handler: clusterGet, AccessHandler: access.AllowAuthenticated},
 }
+
+// clusterMemberRemoveTimeout bounds the store cleanup of a member removal when the
+// requesting client is gone.
+const clusterMemberRemoveTimeout = 2 * time.Minute
 
 var clusterInternalCmd = types.Endpoint{
 	Path: "cluster",
@@ -696,9 +701,14 @@ func clusterMemberDelete(s types.State, r *http.Request) types.Response {
 		}
 	}
 
+	// Finish the removal, including the node reset and PostRemove hooks, even if the
+	// requester hangs up: a disconnect mid-removal leaves a half-removed member.
+	opCtx, opCancel := context.WithTimeout(context.WithoutCancel(ctx), clusterMemberRemoveTimeout)
+	defer opCancel()
+
 	// Remove the cluster member from the database using its address if available; otherwise
 	// return an error indicating that no address was provided or found.
-	err = s.Database().Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err = s.Database().Transaction(opCtx, func(ctx context.Context, tx *sql.Tx) error {
 		return cluster.DeleteCoreClusterMember(ctx, tx, addr)
 	})
 
@@ -706,9 +716,10 @@ func clusterMemberDelete(s types.State, r *http.Request) types.Response {
 		return types.SmartError(err)
 	}
 
-	// Remove the node from dqlite, if it has a record there.
+	// Remove the node from dqlite, retrying, since a concurrent join or eviction can
+	// briefly make the raft cluster unusable.
 	if index >= 0 {
-		err = leader.Remove(ctx, info[index].ID)
+		err = db.RemoveDqliteMember(opCtx, s.Database().Leader, info[index].ID)
 		if err != nil {
 			return types.SmartError(err)
 		}
@@ -722,7 +733,7 @@ func clusterMemberDelete(s types.State, r *http.Request) types.Response {
 		return types.SmartError(err)
 	}
 
-	err = internalClient.DeleteTrustStoreEntry(ctx, localClient, name)
+	err = internalClient.DeleteTrustStoreEntry(opCtx, localClient, name)
 	if err != nil && !force {
 		return types.SmartError(err)
 	}
@@ -735,7 +746,7 @@ func clusterMemberDelete(s types.State, r *http.Request) types.Response {
 
 		logger.Warn("Failed connecting to cluster member to perform a node reset", slog.String("error", err.Error()), slog.Bool("force", force))
 	} else {
-		err = internalClient.ResetClusterMember(ctx, client, name, force)
+		err = internalClient.ResetClusterMember(opCtx, client, name, force)
 		if err != nil && !force {
 			return types.SmartError(err)
 		}
@@ -747,7 +758,7 @@ func clusterMemberDelete(s types.State, r *http.Request) types.Response {
 	}
 
 	// Run the PostRemove hook locally.
-	hookCtx, hookCancel := context.WithCancel(ctx)
+	hookCtx, hookCancel := context.WithCancel(opCtx)
 	err = intState.Hooks.PostRemove(hookCtx, s, force)
 	hookCancel()
 	if err != nil {
@@ -761,7 +772,7 @@ func clusterMemberDelete(s types.State, r *http.Request) types.Response {
 
 	// Run the PostRemove hook on all other members.
 	remotes := s.Truststore()
-	err = clients.Query(ctx, true, func(ctx context.Context, c types.Client) error {
+	err = clients.Query(opCtx, true, func(ctx context.Context, c types.Client) error {
 		c.SetClusterNotification()
 		addrPort, err := types.ParseAddrPort(c.URL().Host)
 		if err != nil {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand"
 	"net"
@@ -12,7 +13,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	dqlite "github.com/canonical/go-dqlite/v3/app"
@@ -285,6 +288,88 @@ func (db *DqliteDB) Cluster(ctx context.Context, client *dqliteClient.Client) ([
 	}
 
 	return members, nil
+}
+
+const (
+	// dqliteRemoveMaxAttempts bounds the eviction retries, about 3s of backoff in total.
+	dqliteRemoveMaxAttempts = 6
+
+	dqliteRemoveRetryDelay = 100 * time.Millisecond
+)
+
+// dqliteRemoveFunc is the raw go-dqlite Remove RPC; a variable so tests can inject transient failures.
+var dqliteRemoveFunc = func(ctx context.Context, leader *dqliteClient.Client, id uint64) error {
+	return leader.Remove(ctx, id)
+}
+
+// RemoveDqliteMember evicts the member with the given ID from the dqlite cluster, resolving
+// the leader afresh on every attempt. Transient failures are retried with backoff, and a
+// member that is already gone counts as success, so a concurrent eviction does not fail.
+func RemoveDqliteMember(ctx context.Context, leaderFunc func(context.Context) (*dqliteClient.Client, error), id uint64) error {
+	delay := dqliteRemoveRetryDelay
+
+	for attempt := 1; ; attempt++ {
+		leader, err := leaderFunc(ctx)
+		if err == nil {
+			err = dqliteRemoveFunc(ctx, leader, id)
+			if leader != nil {
+				leader.Close()
+			}
+
+			if err == nil || isDqliteMemberGone(err) {
+				return nil
+			}
+		}
+
+		if attempt >= dqliteRemoveMaxAttempts || !isTransientDqliteError(err) {
+			return fmt.Errorf("Failed to evict dqlite member %d: %w", id, err)
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("Failed to evict dqlite member %d: %w (last error: %w)", id, ctx.Err(), err)
+		case <-time.After(delay):
+		}
+
+		delay *= 2
+	}
+}
+
+// isDqliteMemberGone reports whether err means the member is absent from the raft cluster.
+// go-dqlite keeps its error types internal, so match on the libdqlite message.
+func isDqliteMemberGone(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "server ID is not valid")
+}
+
+// isTransientDqliteError reports whether a Remove RPC failure is worth retrying: transport
+// trouble, election churn, or a raft configuration change running concurrently.
+func isTransientDqliteError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var netErr net.Error
+
+	if errors.As(err, &netErr) {
+		return true
+	}
+
+	for _, transientErr := range []error{io.EOF, io.ErrUnexpectedEOF, syscall.ECONNRESET, syscall.ECONNABORTED, syscall.EPIPE, syscall.ECONNREFUSED, context.DeadlineExceeded} {
+		if errors.Is(err, transientErr) {
+			return true
+		}
+	}
+
+	// go-dqlite keeps ErrRequest and ErrNoAvailableLeader behind its internal protocol
+	// package, so fall back to their message text.
+	msg := strings.ToLower(err.Error())
+
+	return strings.Contains(msg, "no available dqlite leader") ||
+		strings.Contains(msg, "configuration change is already in progress") ||
+		strings.Contains(msg, "not the leader") ||
+		strings.Contains(msg, "leadership") ||
+		strings.Contains(msg, "busy") ||
+		strings.Contains(msg, "locked")
 }
 
 // Status returns the current status of the database.
